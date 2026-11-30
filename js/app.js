@@ -797,7 +797,7 @@
   // announcement, without the button names: nothing is said in #pick-live for Mark done or Undo.
   let undo = null; // what Mark done changed, so Undo can put it back
   let undoTimer = 0;
-  let undoPointerInBanner = false; // mouseenter/leave on #done-banner; :hover is not enough for tests
+  let undoPointerInBanner = false; // mouse/pen pointerenter/leave on #done-banner; :hover is not enough for tests
   let doneLineText = null; // the #done-line sentence from the HTML, captured once, never a new string
 
   function bannerHoldsUndo() {
@@ -963,24 +963,36 @@
     }
   }
 
-  function requestUsageFill() {
+  // Asks the extension to read Usage. Resolves with its reply, or with no-extension after
+  // FILL_TIMEOUT_MS. A reply that comes after that still counts: onLate gets it, for up to
+  // QP.app.FILL_LATE_MS more. One request is awaited at a time; stopFillWait ends the wait.
+  let stopFillWait = null;
+  function requestUsageFill(onLate) {
+    if (stopFillWait) stopFillWait();
     return new Promise(resolve => {
       const id = 'byt-' + Date.now() + '-' + Math.random().toString(16).slice(2);
-      let done = false;
-      function finish(value) {
-        if (done) return;
-        done = true;
+      let timedOut = false;
+      let lateTimer = 0;
+      function stop() {
         window.removeEventListener('message', onMsg);
         clearTimeout(timer);
-        resolve(value);
+        clearTimeout(lateTimer);
+        if (stopFillWait === stop) stopFillWait = null;
       }
       function onMsg(event) {
         if (event.source !== window) return;
         const data = event.data;
         if (!data || data.source !== 'byt-extension' || data.type !== 'fill-result' || data.id !== id) return;
-        finish(data);
+        stop();
+        if (timedOut) onLate(data);
+        else resolve(data);
       }
-      const timer = setTimeout(() => finish({ ok: false, error: 'no-extension' }), FILL_TIMEOUT_MS);
+      const timer = setTimeout(() => {
+        timedOut = true;
+        lateTimer = setTimeout(stop, QP.app.FILL_LATE_MS);
+        resolve({ ok: false, error: 'no-extension' });
+      }, FILL_TIMEOUT_MS);
+      stopFillWait = stop;
       window.addEventListener('message', onMsg);
       window.postMessage({ source: 'byt-page', type: 'fill-request', id: id }, '*');
     });
@@ -1060,12 +1072,19 @@
     showFillStatus('working', FILL_WORKING);
     let result = null;
     try {
-      result = await requestUsageFill();
+      // A late reply (after the no-extension hint) is applied the same way, unless the user
+      // has typed or started another Fill since: both bump fillGen.
+      result = await requestUsageFill(late => { if (gen === fillGen) applyFillResult(gen, late, true); });
     } catch (e) {
       result = { ok: false, error: 'parse' };
     }
     if (gen !== fillGen) return;
+    applyFillResult(gen, result, false);
+  }
+
+  function applyFillResult(gen, result, late) {
     if (!result || result.ok !== true || !result.usage || result.usage.sessionPct == null || result.usage.weeklyPct == null) {
+      if (late) return; // the no-extension hint and open fields already cover it
       if (result && result.error === 'no-extension') {
         // First-timers without the extension go straight to typing: open the fields, focus Session %.
         state.manual = true;
@@ -1110,6 +1129,7 @@
 
   function clearAll() {
     fillGen += 1;
+    if (stopFillWait) stopFillWait();
     fillReads = 0;
     showFillStatus('', '');
     try { sessionStorage.removeItem(STORE_KEY); } catch (e) { /* 没存过 */ }
@@ -1157,6 +1177,7 @@
       $('clear-msg').hidden = true;
       if (!applyingFill) {
         fillGen += 1;
+        if (stopFillWait) stopFillWait(); // typing wins over a reply still on its way
         showFillStatus('', '');
       }
       if (state.computedAt && !state.edited) { state.edited = true; renderResults(); renderRecs(); }
@@ -1179,8 +1200,18 @@
     $('recalc-btn').addEventListener('click', goRecalc);
     $('undo-btn').addEventListener('click', undoDone);
     const banner = $('done-banner');
-    banner.addEventListener('mouseenter', () => { undoPointerInBanner = true; pauseUndoTimer(); });
-    banner.addEventListener('mouseleave', () => { undoPointerInBanner = false; armUndoTimer(); });
+    // Hover holds Undo for a mouse or pen only (#41). On touch, a tap's compatibility mouseenter
+    // has no mouseleave until the next tap elsewhere, so a tap on the line would hold Undo forever.
+    banner.addEventListener('pointerenter', ev => {
+      if (ev.pointerType === 'touch') return;
+      undoPointerInBanner = true;
+      pauseUndoTimer();
+    });
+    banner.addEventListener('pointerleave', ev => {
+      if (ev.pointerType === 'touch' || !undoPointerInBanner) return;
+      undoPointerInBanner = false;
+      armUndoTimer();
+    });
     banner.addEventListener('focusin', pauseUndoTimer);
     banner.addEventListener('focusout', ev => {
       if (ev.relatedTarget && banner.contains(ev.relatedTarget)) return;
@@ -1206,6 +1237,17 @@
       if (location.hash === '#load-extension') revealLoadExtension();
     });
     if (location.hash === '#load-extension') revealLoadExtension();
+    // Opened at #load-extension (a shared link, or a refresh after the install link): when the
+    // page finishes loading, Chrome runs its own fragment scroll and, since the section is not
+    // focusable, drops focus to body. Put it back on the heading once that has run.
+    window.addEventListener('load', function () {
+      setTimeout(function () {
+        if (location.hash !== '#load-extension') return;
+        const active = document.activeElement;
+        if (active && active !== document.body) return; // someone already moved focus on purpose
+        revealLoadExtension();
+      }, 0);
+    });
 
     restore();
     // index.html marks both Fill buttons primary; pick one so a reload in the done state keeps one primary.
@@ -1222,6 +1264,8 @@
     postToPage: function (payload) { window.postMessage(payload, '*'); },
     // How long Undo stays after Mark done, read at each Mark done; expireUndo is what the
     // timer runs, so tests can end it without waiting (headless runs use virtual time).
-    UNDO_MS: 8000, expireUndo: expireUndo, markDone: markDone
+    UNDO_MS: 8000, expireUndo: expireUndo, markDone: markDone,
+    // How long a Fill reply is still accepted after the no-extension hint, read at each timeout.
+    FILL_LATE_MS: 30000
   };
 })();

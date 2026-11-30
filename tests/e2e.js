@@ -1262,6 +1262,114 @@
     return breaks;
   }
 
+  // Counts the app's own window 'message' listeners from here on (the test bridge is added before).
+  function trackMessageListeners() {
+    const win = W;
+    const realAdd = win.addEventListener;
+    const realRemove = win.removeEventListener;
+    const live = new Set();
+    let added = 0;
+    win.addEventListener = function (type, fn) {
+      if (type === 'message') { live.add(fn); added += 1; }
+      return realAdd.apply(this, arguments);
+    };
+    win.removeEventListener = function (type, fn) {
+      if (type === 'message') live.delete(fn);
+      return realRemove.apply(this, arguments);
+    };
+    return {
+      live: () => live.size,
+      added: () => added,
+      restore: () => { win.addEventListener = realAdd; win.removeEventListener = realRemove; }
+    };
+  }
+
+  test('A Fill reply that arrives after the 1.5s timeout is still used: the no-extension hint becomes Filled from Usage, the fields fill, and at most one listener waits for it', async () => {
+    await fresh();
+    await reloadApp();
+    const usage = fixtureUsage();
+    const ids = [];
+    installUsageBridge(data => { ids.push(data.id); return null; }); // the extension is slow: no reply in time
+    const spy = trackMessageListeners();
+    try {
+      $('fill-usage-btn').click();
+      eq(spy.live(), 1, 'one listener while reading');
+      await wait(1700);
+      eq($('fill-status').textContent, FILL_NO_EXT, 'timeout shows the no-extension hint');
+      eq(D.activeElement, $('claude-s-pct'), 'focus on Session %');
+      eq(spy.live(), 1, 'still listening for a late reply after the timeout');
+
+      $('fill-usage-btn').click();
+      await wait(1700);
+      eq(ids.length, 2, 'two requests sent');
+      eq(spy.live(), 1, 'a second Fill replaces the first listener instead of adding one');
+
+      deliverUsage(ids[0], { ok: true, usage: usage });
+      await flushFill();
+      eq($('claude-s-pct').value, '', 'a reply to the replaced request is ignored');
+
+      deliverUsage(ids[1], { ok: true, usage: usage });
+      await flushFill();
+      eq($('fill-status').textContent, FILL_OK, 'late reply turns the hint into Filled from Usage');
+      eq($('claude-s-pct').value, String(usage.sessionPct), 'Session % filled');
+      eq($('claude-w-pct').value, String(usage.weeklyPct), 'Weekly % filled');
+      ok(W.QP.app.state.filled && W.QP.app.state.usageReady, 'state says filled');
+      ok(!$('fill-status').querySelector('a'), 'the install link is gone');
+      eq(spy.live(), 0, 'no listener left after the late reply');
+
+      deliverUsage(ids[1], { ok: true, usage: usage });
+      await flushFill();
+      eq(spy.live(), 0, 'a duplicate reply adds nothing');
+      eq(spy.added(), 2, 'one listener per Fill, never more');
+    } finally {
+      spy.restore();
+      removeUsageBridge();
+    }
+  });
+
+  test('A late Fill reply never overwrites typing, and stops being awaited after QP.app.FILL_LATE_MS', async () => {
+    await fresh();
+    await reloadApp();
+    const usage = fixtureUsage();
+    const ids = [];
+    installUsageBridge(data => { ids.push(data.id); return null; });
+    const spy = trackMessageListeners();
+    const lateMs = W.QP.app.FILL_LATE_MS;
+    try {
+      ok(lateMs >= 10000, 'a slow extension gets a long window by default (' + lateMs + ')');
+      $('fill-usage-btn').click();
+      await wait(1700);
+      eq($('fill-status').textContent, FILL_NO_EXT, 'timeout hint');
+      setVal('claude-s-pct', '40');
+      eq(spy.live(), 0, 'typing stops waiting for the late reply');
+      deliverUsage(ids[0], { ok: true, usage: usage });
+      await flushFill();
+      eq($('claude-s-pct').value, '40', 'typed Session % stays');
+      ok(!W.QP.app.state.filled, 'not marked filled');
+
+      W.QP.app.FILL_LATE_MS = 50;
+      $('fill-usage-btn').click();
+      await wait(1700);
+      await wait(120);
+      eq(spy.live(), 0, 'the late window ends on its own');
+      deliverUsage(ids[1], { ok: true, usage: usage });
+      await flushFill();
+      eq($('fill-status').textContent, FILL_NO_EXT, 'a reply after the late window is ignored');
+      eq($('claude-s-pct').value, '40', 'fields unchanged');
+
+      W.QP.app.FILL_LATE_MS = lateMs;
+      $('fill-usage-btn').click();
+      await wait(1700);
+      eq(spy.live(), 1, 'waiting again');
+      W.QP.app.clearAll();
+      eq(spy.live(), 0, 'Clear stops waiting');
+    } finally {
+      W.QP.app.FILL_LATE_MS = lateMs;
+      spy.restore();
+      removeUsageBridge();
+    }
+  });
+
   test('No-extension install link opens the in-page Load unpacked steps and never opens Markdown', async () => {
     await fresh();
     await reloadApp();
@@ -1313,11 +1421,64 @@
       steps[0].indexOf('Load unpacked') !== -1 && steps[0].indexOf('extension/') !== -1, 'step 1 matches README');
     ok(steps[1].indexOf('https://claude.ai/settings/usage') !== -1 &&
       steps[1].indexOf('leave the tab open') !== -1, 'step 2 matches README');
-    ok(steps[2].indexOf('sh scripts/serve.sh') !== -1 && steps[2].indexOf('http://127.0.0.1:8000/') !== -1 &&
-      steps[2].indexOf('Fill from Claude Usage') !== -1 && steps[2].indexOf('Get project') !== -1 &&
-      steps[2].indexOf('Mark done') !== -1, 'step 3 matches README');
+    // The reader is already on this page (maybe file://, maybe not port 8000): step 3 sends them back here.
+    eq(steps[2], 'Come back here and Fill again.', 'step 3 brings the reader back to this page');
     ok(text($('load-extension')).indexOf('30 seconds') === -1, 'install section has no 30 seconds');
     ok(text($('load-extension')).indexOf('No problem') === -1, 'install section has no No problem');
+  });
+
+  // Opening index.html#load-extension directly (a shared link, or a refresh after the install link).
+  // Chrome runs its own fragment scroll when the page finishes loading and, because the section
+  // itself is not focusable, drops focus to body; the app puts it back on the heading after load.
+  function loadAppAt(hash) {
+    return new Promise(resolve => {
+      frame.onload = () => {
+        W = frame.contentWindow;
+        D = W.document;
+        W.QP.now = () => new Date(2026, 6, 13, 10, 0, 0);
+        W.addEventListener('error', e => appErrors.push(e.message));
+        resolve();
+      };
+      frame.src = '../index.html?deep=' + Date.now() + hash; // a new query, so it is a real load, not a same-page hash change
+    });
+  }
+
+  function focusRingRule(selector) {
+    for (const sheet of Array.from(D.styleSheets)) {
+      let rules = [];
+      try { rules = Array.from(sheet.cssRules); } catch (e) { continue; }
+      const hit = rules.find(r => r.selectorText && r.selectorText.split(',').map(x => x.trim()).indexOf(selector) !== -1);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  test('Opening index.html#load-extension directly opens More and leaves focus on the Load unpacked heading after window load, with the page focus ring', async () => {
+    await fresh();
+    try {
+      await loadAppAt('#load-extension');
+      // Give Chrome's own load-time fragment handling a few turns to run after the load event.
+      await wait(50);
+      await wait(0);
+      const heading = $('load-extension').querySelector('h3');
+      ok($('overflow').open, 'More is open');
+      ok(isShown($('load-extension')), 'Load unpacked steps are visible');
+      eq(text(heading).trim(), 'Load unpacked', 'heading text');
+      eq(heading.getAttribute('tabindex'), '-1', 'heading takes focus without joining the Tab order');
+      eq(D.activeElement, heading, 'focus is on the Load unpacked heading after load, not body (' + nodeName(D.activeElement) + ')');
+      await wait(300);
+      eq(D.activeElement, heading, 'and it stays there');
+
+      const rule = focusRingRule('h3:focus-visible');
+      ok(rule, 'h3:focus-visible shares a focus ring rule');
+      eq(rule.style.outlineWidth, '3px', 'ring width matches buttons and links');
+      eq(rule.style.outlineStyle, 'solid', 'ring style');
+      eq(rule.style.outlineColor.replace(/\s+/g, ''), 'rgb(127,184,166)', 'ring color is #7fb8a6');
+      ok(focusRingRule('button:focus-visible') === rule, 'same rule as buttons, so the heading ring matches');
+    } finally {
+      await loadApp(false);
+    }
+    eq(W.location.hash, '', 'later tests start without the hash');
   });
 
   test('No-extension install link does not break mid-word at 1280 or 390', async () => {
@@ -2905,9 +3066,29 @@
   }
 
   // The pointer moving onto or off the done banner. These checks cannot move a real pointer, so
-  // they send what the browser sends then (mouseenter and mouseleave do not bubble).
-  function pointerOnBanner(on) {
-    $('done-banner').dispatchEvent(new W.MouseEvent(on ? 'mouseenter' : 'mouseleave'));
+  // they send what the browser sends then for a mouse: pointerenter/leave, then the compatibility
+  // mouseenter/leave (none of them bubble).
+  function pointerOnBanner(on, pointerType) {
+    const banner = $('done-banner');
+    banner.dispatchEvent(new W.PointerEvent(on ? 'pointerenter' : 'pointerleave', { pointerType: pointerType || 'mouse' }));
+    banner.dispatchEvent(new W.MouseEvent(on ? 'mouseenter' : 'mouseleave'));
+  }
+
+  // A finger tapping the banner line (not a button) at phone width. A touch pointer enters and
+  // leaves around the tap, but the compatibility mouseenter stays until the next tap elsewhere
+  // (sticky hover), and focus does not move into the banner.
+  function tapBannerLine() {
+    const banner = $('done-banner');
+    const line = $('done-line');
+    const touch = { pointerType: 'touch', bubbles: true };
+    banner.dispatchEvent(new W.PointerEvent('pointerenter', { pointerType: 'touch' }));
+    line.dispatchEvent(new W.PointerEvent('pointerdown', touch));
+    line.dispatchEvent(new W.PointerEvent('pointerup', touch));
+    banner.dispatchEvent(new W.PointerEvent('pointerleave', { pointerType: 'touch' }));
+    banner.dispatchEvent(new W.MouseEvent('mouseenter'));
+    line.dispatchEvent(new W.MouseEvent('mousedown', { bubbles: true }));
+    line.dispatchEvent(new W.MouseEvent('mouseup', { bubbles: true }));
+    line.dispatchEvent(new W.MouseEvent('click', { bubbles: true }));
   }
 
   // Move focus out of the done banner onto a visible step 1 field, and send mouseleave, so
@@ -3078,6 +3259,58 @@
       clock.fire();
       ok(!isShown(undoBtn()), 'that window ending takes Undo away');
       ok(isShown($('done-banner')), 'the banner stays');
+    } finally {
+      if (clock) clock.restore();
+      instantScroll(false);
+    }
+  });
+
+  test('#41 touch: at 390px, tapping the done banner line does not hold Undo; its timer keeps running and Undo goes when it ends', async () => {
+    instantScroll(true);
+    let clock = null;
+    const oldWidth = frame.style.width;
+    try {
+      frame.style.width = '390px';
+      clock = holdUndoTimer();
+      const hero = await heroForCopy();
+      doneBtnOf(hero).click();
+      leaveDoneBanner();
+      eq(clock.pending().join(), '8000', 'focus outside the banner: the Undo window runs');
+      D.activeElement.blur();
+      eq(D.activeElement, D.body, 'nothing focused, like after a tap on plain text');
+
+      tapBannerLine();
+      eq(D.activeElement, D.body, 'the tap does not move focus into the banner');
+      eq(clock.pending().join(), '8000', 'the tap does not pause the Undo window');
+      ok(isShown(undoBtn()), 'Undo is still offered during the window');
+      clock.fire();
+      ok(!isShown(undoBtn()), 'the window ends and Undo goes, without another tap');
+      ok(isShown($('done-banner')), 'the banner stays');
+    } finally {
+      frame.style.width = oldWidth;
+      if (clock) clock.restore();
+      instantScroll(false);
+    }
+  });
+
+  test('#41 touch: a pen or mouse hover still holds Undo, and a touch pointerleave never starts a window while focus is in the banner', async () => {
+    instantScroll(true);
+    let clock = null;
+    try {
+      clock = holdUndoTimer();
+      const hero = await heroForCopy();
+      doneBtnOf(hero).click();
+      leaveDoneBanner();
+      pointerOnBanner(true, 'pen');
+      eq(clock.pending().length, 0, 'pen hover pauses');
+      pointerOnBanner(false, 'pen');
+      eq(clock.pending().join(), '8000', 'pen leave starts a fresh window');
+      focusInApp(undoBtn());
+      eq(clock.pending().length, 0, 'focus on Undo pauses');
+      tapBannerLine();
+      eq(clock.pending().length, 0, 'a tap while Undo has focus keeps it paused');
+      clock.fire();
+      ok(isShown(undoBtn()), 'Undo stays while it has focus');
     } finally {
       if (clock) clock.restore();
       instantScroll(false);
