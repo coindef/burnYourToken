@@ -1280,6 +1280,7 @@
     return {
       live: () => live.size,
       added: () => added,
+      listeners: () => Array.from(live),
       restore: () => { win.addEventListener = realAdd; win.removeEventListener = realRemove; }
     };
   }
@@ -1370,6 +1371,103 @@
     }
   });
 
+  // While this holds, the app's 1.5s Fill timeout (the no-extension hint) runs on the next turn
+  // instead, so a check of the late window does not spend 1.7s of the e2e page's 60s virtual
+  // time budget (tests/run.sh). The tests above wait the real 1.5s. Other timers run as usual.
+  // Returns restore().
+  function quickFillTimeout() {
+    const win = W;
+    const realSet = win.setTimeout;
+    win.setTimeout = function (fn, ms) {
+      if (ms !== 1500) return realSet.apply(win, arguments);
+      return realSet.call(win, fn, 0);
+    };
+    return () => { win.setTimeout = realSet; };
+  }
+
+  test('A late Fill reply never overwrites a number set without an input or change event (a script assigning .value): Session % keeps 42, the hint stays, and the reply is not applied', async () => {
+    await fresh();
+    await reloadApp();
+    const usage = fixtureUsage();
+    ok(String(usage.sessionPct) !== '42', 'the reply carries another Session % (' + usage.sessionPct + ')');
+    const ids = [];
+    installUsageBridge(data => { ids.push(data.id); return null; });
+    const spy = trackMessageListeners();
+    const restoreTimeout = quickFillTimeout();
+    const form = $('calc-form');
+    const heard = [];
+    const hear = e => heard.push(e.type);
+    form.addEventListener('input', hear);
+    form.addEventListener('change', hear);
+    try {
+      $('fill-usage-btn').click();
+      await flushFill();
+      eq($('fill-status').textContent, FILL_NO_EXT, 'the no-extension hint: the late wait is open');
+      eq(spy.live(), 1, 'one listener waits for a late reply');
+
+      $('claude-s-pct').value = '42'; // assigned only, unlike setVal: no input or change event
+      eq(heard.join(), '', 'the form heard no input or change event');
+      eq(spy.live(), 1, 'so the wait is still open');
+
+      eq(ids.length, 1, 'the request was sent');
+      deliverUsage(ids[0], { ok: true, usage: usage });
+      await flushFill();
+      eq($('claude-s-pct').value, '42', 'the programmatic Session % stays');
+      eq($('claude-w-pct').value, '', 'Weekly % stays empty: the late reply is not applied at all');
+      eq($('fill-status').textContent, FILL_NO_EXT, 'the hint stays; it does not become Filled from Usage.');
+      ok(!W.QP.app.state.filled, 'not marked filled');
+      eq(spy.live(), 0, 'the reply ended the wait');
+    } finally {
+      form.removeEventListener('input', hear);
+      form.removeEventListener('change', hear);
+      restoreTimeout();
+      spy.restore();
+      removeUsageBridge();
+    }
+  });
+
+  test('A second Fill while the first is still reading Usage settles the first Fill: its await ends instead of hanging, its reply is never applied, and only the second request listens', async () => {
+    await fresh();
+    await reloadApp();
+    const usage = fixtureUsage();
+    const ids = [];
+    installUsageBridge(data => { ids.push(data.id); return null; });
+    const spy = trackMessageListeners();
+    try {
+      ok(typeof W.QP.app.fillFromUsage === 'function', 'QP.app.fillFromUsage is what the Fill button runs');
+      const first = W.QP.app.fillFromUsage();
+      let firstEnd = 'pending';
+      first.then(() => { firstEnd = 'resolved'; }, () => { firstEnd = 'rejected'; });
+      eq($('fill-status').textContent, FILL_WORKING, 'the first Fill is reading Usage');
+      eq(spy.live(), 1, 'one listener');
+      const firstListener = spy.listeners()[0];
+
+      $('fill-usage-btn').click(); // the second Fill
+      eq(spy.live(), 1, 'still one listener');
+      ok(spy.listeners()[0] !== firstListener, 'the first request’s listener is the one removed');
+      await flushFill();
+      eq(ids.length, 2, 'two requests sent');
+      eq(firstEnd, 'resolved', 'the first Fill settles instead of waiting forever');
+      eq($('fill-status').textContent, FILL_WORKING, 'and changes nothing: the second Fill is still reading');
+
+      deliverUsage(ids[0], { ok: true, usage: usage });
+      await flushFill();
+      eq($('claude-s-pct').value, '', 'a reply to the first request is ignored');
+      eq($('fill-status').textContent, FILL_WORKING, 'still reading for the second');
+      eq(spy.live(), 1, 'the second request still listens');
+
+      deliverUsage(ids[1], { ok: true, usage: usage });
+      await flushFill();
+      eq($('claude-s-pct').value, String(usage.sessionPct), 'the second reply fills Session %');
+      eq($('fill-status').textContent, FILL_OK, 'Filled from Usage.');
+      eq(spy.live(), 0, 'no listener left');
+      eq(spy.added(), 2, 'one listener per Fill');
+    } finally {
+      spy.restore();
+      removeUsageBridge();
+    }
+  });
+
   test('No-extension install link opens the in-page Load unpacked steps and never opens Markdown', async () => {
     await fresh();
     await reloadApp();
@@ -1425,6 +1523,23 @@
     eq(steps[2], 'Come back here and Fill again.', 'step 3 brings the reader back to this page');
     ok(text($('load-extension')).indexOf('30 seconds') === -1, 'install section has no 30 seconds');
     ok(text($('load-extension')).indexOf('No problem') === -1, 'install section has no No problem');
+  });
+
+  test('Load unpacked steps all end with a period: steps 1 and 2 are their old text plus a period, after the code, and step 3 is unchanged', async () => {
+    await fresh();
+    const box = $('load-extension');
+    const steps = Array.from(box.querySelectorAll('ol li')).map(li => text(li).replace(/\s+/g, ' ').trim());
+    eq(steps.length, 3, 'three Load unpacked steps');
+    const before = [
+      'chrome://extensions → Developer mode → Load unpacked → select extension/',
+      'Open Claude → Settings → Usage (https://claude.ai/settings/usage) and leave the tab open'
+    ];
+    eq(steps[0], before[0] + '.', 'step 1 is its old text plus a period');
+    eq(steps[1], before[1] + '.', 'step 2 is its old text plus a period');
+    eq(steps[2], 'Come back here and Fill again.', 'step 3 is unchanged');
+    steps.forEach((s, i) => ok(/\.$/.test(s), 'step ' + (i + 1) + ' ends with a period: ' + s));
+    eq(Array.from(box.querySelectorAll('ol li code')).map(c => c.textContent).join(' | '),
+      'chrome://extensions | extension/ | https://claude.ai/settings/usage', 'the code tags stay, and no period goes inside one');
   });
 
   // Opening index.html#load-extension directly (a shared link, or a refresh after the install link).
@@ -3425,6 +3540,107 @@
       eq(primaryIds(), 'recalc-btn', 'Fill again is still the one primary');
       eq(D.activeElement, $('recalc-btn'), 'focus stays on Fill again');
     } finally {
+      removeUsageBridge();
+      instantScroll(false);
+    }
+  });
+
+  test('Mark done ends a Fill wait at once, while Reading Usage… and after the no-extension hint: no message listener is left, and a reply that comes later fills nothing', async () => {
+    const usage = fixtureUsage();
+    instantScroll(true);
+    const ids = [];
+    let spy = null;
+    let restoreTimeout = null;
+    try {
+      let hero = await heroForCopy({ s: 30, w: 40 });
+      installUsageBridge(data => { ids.push(data.id); return null; });
+      spy = trackMessageListeners();
+      $('fill-usage-btn').click();
+      eq($('fill-status').textContent, FILL_WORKING, 'reading');
+      eq(spy.live(), 1, 'one listener while reading');
+      doneBtnOf(hero).click();
+      eq(spy.live(), 0, 'Mark done removes it at once, not at the reply or the 30s cap');
+      await flushFill();
+      eq(ids.length, 1, 'the request was sent');
+      deliverUsage(ids[0], { ok: true, usage: usage });
+      await flushFill();
+      eq($('claude-s-pct').value, '30', 'the reply wrote nothing');
+      ok(!isShown($('fill-status')), 'and said nothing');
+      eq(primaryIds(), 'recalc-btn', 'Fill again is still the one primary');
+
+      // The late wait: Fill timed out and the hint is up.
+      hero = await heroForCopy({ s: 30, w: 40 });
+      restoreTimeout = quickFillTimeout();
+      $('fill-usage-btn').click();
+      await flushFill();
+      eq($('fill-status').textContent, FILL_NO_EXT, 'the no-extension hint: the late wait is open');
+      eq(spy.live(), 1, 'one listener waits for a late reply');
+      eq(ids.length, 2, 'the second request was sent');
+      doneBtnOf(hero).click();
+      eq(spy.live(), 0, 'Mark done removes the late listener too');
+      deliverUsage(ids[1], { ok: true, usage: usage });
+      await flushFill();
+      eq($('claude-s-pct').value, '30', 'the late reply wrote nothing');
+      ok(!isShown($('fill-status')), 'and said nothing');
+      ok(isShown($('done-banner')), 'the banner stays');
+      eq(primaryIds(), 'recalc-btn', 'Fill again is still the one primary');
+      eq(D.activeElement, $('recalc-btn'), 'focus stays on Fill again');
+      eq(spy.added(), 2, 'one listener per Fill');
+    } finally {
+      if (restoreTimeout) restoreTimeout();
+      if (spy) spy.restore();
+      removeUsageBridge();
+      instantScroll(false);
+    }
+  });
+
+  test('pagehide ends a Fill wait (the tab leaving the page), after the no-extension hint and while Reading Usage…: no listener is left, a reply after a return from the back/forward cache fills nothing, and Undo still goes', async () => {
+    await fresh();
+    await reloadApp();
+    const usage = fixtureUsage();
+    const ids = [];
+    installUsageBridge(data => { ids.push(data.id); return null; });
+    const spy = trackMessageListeners();
+    const restoreTimeout = quickFillTimeout();
+    instantScroll(true);
+    try {
+      $('fill-usage-btn').click();
+      await flushFill();
+      eq($('fill-status').textContent, FILL_NO_EXT, 'the no-extension hint: the late wait is open');
+      eq(spy.live(), 1, 'one listener waits for a late reply');
+      W.dispatchEvent(new W.Event('pagehide'));
+      eq(spy.live(), 0, 'pagehide removes it');
+      eq(ids.length, 1, 'the request was sent');
+      deliverUsage(ids[0], { ok: true, usage: usage });
+      await flushFill();
+      eq($('claude-s-pct').value, '', 'the late reply fills nothing');
+      eq($('fill-status').textContent, FILL_NO_EXT, 'and the hint stays');
+      ok(!W.QP.app.state.filled, 'not marked filled');
+
+      // Before the timeout: the read is dropped, and Reading Usage… does not stay behind.
+      $('fill-usage-btn').click();
+      eq($('fill-status').textContent, FILL_WORKING, 'reading');
+      eq(spy.live(), 1, 'one listener while reading');
+      W.dispatchEvent(new W.Event('pagehide'));
+      eq(spy.live(), 0, 'pagehide removes it before the timeout too');
+      await flushFill();
+      ok(!isShown($('fill-status')), 'Reading Usage… goes, and no error or hint takes its place (' + text($('fill-status')) + ')');
+      eq(ids.length, 2, 'the second request was sent');
+      deliverUsage(ids[1], { ok: true, usage: usage });
+      await flushFill();
+      eq($('claude-s-pct').value, '', 'its reply fills nothing either');
+      ok(!isShown($('fill-status')), 'and says nothing');
+      eq(spy.added(), 2, 'one listener per Fill');
+
+      const hero = await heroForCopy();
+      doneBtnOf(hero).click();
+      ok(isShown(undoBtn()), 'Undo after Mark done');
+      W.dispatchEvent(new W.Event('pagehide'));
+      ok(!isShown(undoBtn()), 'pagehide still takes Undo away');
+      ok(isShown($('done-banner')), 'the banner stays');
+    } finally {
+      restoreTimeout();
+      spy.restore();
       removeUsageBridge();
       instantScroll(false);
     }

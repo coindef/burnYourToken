@@ -758,13 +758,15 @@
 
   // 做完一个：记下来，提示用户回用量页重新算，再推下一个（v0 手动，不自动追踪）
   // A Fill still reading Usage is dropped: its reply would land in the done state and hand the
-  // hidden Get project the primary and focus. Fill again starts a new read.
+  // hidden Get project the primary and focus. Fill again starts a new read. Its wait ends here
+  // too, before the no-extension hint or after it, so no listener is left for that reply.
   function markDone(p) {
     undo = {
       id: p.id, done: state.done.slice(), doneTitles: state.doneTitles.slice(),
       lastDone: state.lastDone, filled: state.filled, primary: primaryNow
     };
     fillGen += 1;
+    if (stopFillWait) stopFillWait();
     showFillStatus('', '');
     if (state.done.indexOf(p.id) === -1) {
       state.done.push(p.id);
@@ -869,6 +871,11 @@
     scrollToTarget($('recs'), 'start', $('recs-title'));
   }
 
+  // The step 1 numbers (plan and used/left are not among them): Fill again empties them, and a
+  // late Fill reply is applied only while they are as they were when that Fill started.
+  const NUMBER_FIELDS = ['-s-pct', '-s-h', '-s-m', '-s-clock', '-w-pct', '-w-day', '-w-clock'];
+  const numbersNow = () => JSON.stringify(NUMBER_FIELDS.map(suffix => $('claude' + suffix).value));
+
   // Fill again: back to step 1 and run Fill directly. Get project stays a separate click.
   // Starts fresh: drops the done banner, old result, old numbers (plan and used/left stay) and
   // the Not this one skips, so only Fill's own status shows. The finished list stays for
@@ -881,7 +888,7 @@
     state.usageReady = false;
     state.filled = false;
     state.skipped = core.skipsAfter(state.skipped, 'fill-again');
-    ['-s-pct', '-s-h', '-s-m', '-s-clock', '-w-pct', '-w-day', '-w-clock'].forEach(suffix => {
+    NUMBER_FIELDS.forEach(suffix => {
       const n = $('claude' + suffix);
       if (n) n.value = '';
     });
@@ -930,6 +937,9 @@
   const INSTALL_HREF = '#load-extension';
   const FILL_PARSE = 'Couldn’t read Usage. Keep Claude → Settings → Usage open, then try again — or copy by hand.';
   const FILL_TIMEOUT_MS = 1500;
+  // What a request resolves with when its wait is ended before a reply or the timeout. The Fill
+  // awaiting it stops there and applies nothing.
+  const FILL_CANCELLED = { ok: false, error: 'cancelled' };
   let fillGen = 0;
   let fillTimer = 0;
   let applyingFill = false;
@@ -965,7 +975,10 @@
 
   // Asks the extension to read Usage. Resolves with its reply, or with no-extension after
   // FILL_TIMEOUT_MS. A reply that comes after that still counts: onLate gets it, for up to
-  // QP.app.FILL_LATE_MS more. One request is awaited at a time; stopFillWait ends the wait.
+  // QP.app.FILL_LATE_MS more. One request is awaited at a time; stopFillWait ends the wait
+  // (a new Fill, typing, Clear, Mark done, pagehide). Ended before the timeout, the request
+  // resolves with FILL_CANCELLED, so no await is left hanging; after it, the promise already
+  // holds no-extension and is not resolved again.
   let stopFillWait = null;
   function requestUsageFill(onLate) {
     if (stopFillWait) stopFillWait();
@@ -977,7 +990,11 @@
         window.removeEventListener('message', onMsg);
         clearTimeout(timer);
         clearTimeout(lateTimer);
-        if (stopFillWait === stop) stopFillWait = null;
+        if (stopFillWait === cancel) stopFillWait = null;
+      }
+      function cancel() {
+        stop();
+        if (!timedOut) resolve(FILL_CANCELLED);
       }
       function onMsg(event) {
         if (event.source !== window) return;
@@ -992,7 +1009,7 @@
         lateTimer = setTimeout(stop, QP.app.FILL_LATE_MS);
         resolve({ ok: false, error: 'no-extension' });
       }, FILL_TIMEOUT_MS);
-      stopFillWait = stop;
+      stopFillWait = cancel;
       window.addEventListener('message', onMsg);
       window.postMessage({ source: 'byt-page', type: 'fill-request', id: id }, '*');
     });
@@ -1069,16 +1086,27 @@
 
   async function fillFromUsage() {
     const gen = ++fillGen;
+    const numbers = numbersNow();
     showFillStatus('working', FILL_WORKING);
     let result = null;
     try {
       // A late reply (after the no-extension hint) is applied the same way, unless the user
-      // has typed or started another Fill since: both bump fillGen.
-      result = await requestUsageFill(late => { if (gen === fillGen) applyFillResult(gen, late, true); });
+      // has typed or started another Fill since: both bump fillGen. A number set with no input
+      // or change event (a script assigning .value) bumps nothing, so the numbers must also
+      // still be what they were when this Fill started; otherwise the reply is dropped.
+      result = await requestUsageFill(late => {
+        if (gen === fillGen && numbersNow() === numbers) applyFillResult(gen, late, true);
+      });
     } catch (e) {
       result = { ok: false, error: 'parse' };
     }
     if (gen !== fillGen) return;
+    if (result === FILL_CANCELLED) {
+      // Ended with no newer Fill, typing, Clear or Mark done behind it (pagehide): the read is
+      // dropped, so Reading Usage… goes and nothing is applied.
+      showFillStatus('', '');
+      return;
+    }
     applyFillResult(gen, result, false);
   }
 
@@ -1218,7 +1246,11 @@
       armUndoTimer();
     });
     // Leaving the page takes Undo away, so one shown again from the back/forward cache has none.
-    window.addEventListener('pagehide', dropUndo);
+    // It ends a Fill wait too, so a reply that comes after such a return fills nothing.
+    window.addEventListener('pagehide', () => {
+      dropUndo();
+      if (stopFillWait) stopFillWait();
+    });
     pickVoice = voiceOf($('pick-live'));
     $('not-this-btn').addEventListener('click', notThisOne);
     window.addEventListener('resize', releaseLock);
@@ -1266,6 +1298,9 @@
     // timer runs, so tests can end it without waiting (headless runs use virtual time).
     UNDO_MS: 8000, expireUndo: expireUndo, markDone: markDone,
     // How long a Fill reply is still accepted after the no-extension hint, read at each timeout.
-    FILL_LATE_MS: 30000
+    FILL_LATE_MS: 30000,
+    // What the Fill button runs outside the done state. It returns the call's promise, so tests
+    // can see that a Fill another one replaced still settles.
+    fillFromUsage: fillFromUsage
   };
 })();
